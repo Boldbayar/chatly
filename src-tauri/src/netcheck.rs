@@ -17,7 +17,7 @@ pub struct Finding {
 }
 
 pub fn run() -> Vec<Finding> {
-    let tls: Vec<_> = ["www.instagram.com", "www.facebook.com", "web.telegram.org"]
+    let tls: Vec<_> = ["www.instagram.com", "www.facebook.com", "web.telegram.org", "chatgpt.com"]
         .into_iter()
         .map(|host| std::thread::spawn(move || tls(host)))
         .collect();

@@ -21,6 +21,8 @@ pub type Key = Zeroizing<[u8; 32]>;
 pub type Sessions = BTreeMap<String, Vec<StoredCookie>>;
 pub type Storage = BTreeMap<String, SiteStorage>;
 
+const UNUSED_LIMIT_DAYS: u64 = 10;
+const UNUSED_LIMIT_SECS: u64 = UNUSED_LIMIT_DAYS * 24 * 60 * 60;
 const FORMAT_VERSION: u32 = 1;
 const AAD_WRAPPED_KEY: &[u8] = b"chatly/v1/wrapped-key";
 const AAD_KEY_CHECK: &[u8] = b"chatly/v1/key-check";
@@ -95,6 +97,9 @@ pub struct Settings {
     pub confirm_links: bool,
     pub remember_sessions: bool,
     pub wipe_after_failures: bool,
+    pub keep_messenger_history: bool,
+    pub sign_out_when_unused: bool,
+    pub removed_sites: Vec<Service>,
 }
 
 impl Default for Settings {
@@ -108,6 +113,9 @@ impl Default for Settings {
             confirm_links: true,
             remember_sessions: true,
             wipe_after_failures: false,
+            keep_messenger_history: false,
+            sign_out_when_unused: false,
+            removed_sites: Vec::new(),
         }
     }
 }
@@ -115,7 +123,28 @@ impl Default for Settings {
 impl Settings {
     pub fn sanitized(mut self) -> Self {
         self.auto_lock_minutes = self.auto_lock_minutes.clamp(1, 60);
+        self.removed_sites = Service::ALL.into_iter().filter(|s| self.removed_sites.contains(s)).collect();
         self
+    }
+
+    pub fn is_removed(&self, svc: Service) -> bool {
+        self.removed_sites.contains(&svc)
+    }
+
+    pub fn sites(&self) -> Vec<Service> {
+        Service::ALL.into_iter().filter(|s| !self.is_removed(*s)).collect()
+    }
+
+    pub fn site_or_first(&self, svc: Service) -> Service {
+        if self.is_removed(svc) {
+            self.sites().first().copied().unwrap_or(svc)
+        } else {
+            svc
+        }
+    }
+
+    pub fn keeps_messenger_history(&self) -> bool {
+        self.keep_messenger_history && self.remember_sessions && !self.is_removed(Service::Facebook)
     }
 }
 
@@ -191,6 +220,8 @@ pub struct Vault {
     #[serde(default)]
     pub lockout_until: u64,
     #[serde(default)]
+    pub last_used: u64,
+    #[serde(default)]
     pub settings: Settings,
     #[serde(default, deserialize_with = "known_service")]
     pub last_service: Service,
@@ -211,6 +242,7 @@ impl Vault {
             touch_id: false,
             failed_attempts: 0,
             lockout_until: 0,
+            last_used: 0,
             settings: Settings::default(),
             last_service: Service::default(),
         };
@@ -307,6 +339,25 @@ impl Vault {
     pub fn record_success(&mut self) {
         self.failed_attempts = 0;
         self.lockout_until = 0;
+    }
+
+    pub fn mark_used(&mut self, now: u64) {
+        self.last_used = self.last_used.max(now);
+    }
+
+    pub fn unused_too_long(&self, now: u64) -> bool {
+        self.settings.sign_out_when_unused
+            && self.last_used != 0
+            && now.saturating_sub(self.last_used) >= UNUSED_LIMIT_SECS
+    }
+
+    pub fn expire_if_unused(&mut self, now: u64) -> bool {
+        if !self.unused_too_long(now) {
+            return false;
+        }
+        self.forget_sessions();
+        self.last_used = 0;
+        true
     }
 }
 
@@ -503,6 +554,9 @@ mod tests {
         json["last_service"] = "telegram".into();
         let with_telegram: Vault = serde_json::from_value(json.clone()).unwrap();
         assert_eq!(with_telegram.last_service, Service::Telegram);
+        json["last_service"] = "chatgpt".into();
+        let with_chatgpt: Vault = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(with_chatgpt.last_service, Service::ChatGpt);
         json["last_service"] = "a-site-from-a-newer-build".into();
         let newer: Vault = serde_json::from_value(json).unwrap();
         assert_eq!(newer.last_service, Service::default());
@@ -587,6 +641,94 @@ mod tests {
         assert!(s.lock_on_screen_lock && s.lock_on_hide && s.hide_from_capture);
         assert!(s.confirm_links && s.remember_sessions);
         assert!(!s.lock_on_blur && !s.wipe_after_failures);
+        assert!(!s.keep_messenger_history && !s.keeps_messenger_history());
+    }
+
+    #[test]
+    fn sessions_expire_after_ten_days_unused() {
+        let (mut vault, key) = Vault::create("pw-for-test").unwrap();
+        let mut sessions = Sessions::new();
+        sessions.insert("instagram".into(), vec![cookie("sessionid")]);
+        vault.write_sessions(&key, &sessions).unwrap();
+        vault
+            .write_storage(&key, &[("telegram".to_string(), [("dc".to_string(), "2".to_string())].into())].into())
+            .unwrap();
+        let day = 24 * 60 * 60;
+        let start = 1_700_000_000;
+        vault.mark_used(start);
+        assert!(!vault.unused_too_long(start + 30 * day), "off by default");
+        vault.settings.sign_out_when_unused = true;
+        assert!(!vault.unused_too_long(start + 10 * day - 1));
+        assert!(!vault.unused_too_long(start - 365 * day), "a clock set back never signs you out");
+        assert!(!vault.expire_if_unused(start + 9 * day));
+        assert!(vault.sessions.is_some() && vault.storage.is_some());
+        assert!(vault.unused_too_long(start + 10 * day));
+        assert!(vault.expire_if_unused(start + 10 * day));
+        assert!(vault.sessions.is_none() && vault.storage.is_none());
+        assert!(vault.read_sessions(&key).unwrap().is_empty());
+        assert_eq!(*vault.unlock("pw-for-test").unwrap(), *key, "the password stays");
+        assert!(vault.settings.sign_out_when_unused, "the setting stays");
+        assert!(!vault.expire_if_unused(start + 20 * day), "expires once, then waits for the next unlock");
+    }
+
+    #[test]
+    fn use_time_only_moves_forward() {
+        let (mut vault, _) = Vault::create("pw-for-test").unwrap();
+        vault.settings.sign_out_when_unused = true;
+        assert_eq!(vault.last_used, 0);
+        assert!(!vault.unused_too_long(u64::MAX), "a vault that was never unlocked since the update waits");
+        vault.mark_used(2_000);
+        vault.mark_used(1_000);
+        assert_eq!(vault.last_used, 2_000);
+        let json = serde_json::to_value(&vault).unwrap();
+        let mut old = json.clone();
+        old.as_object_mut().unwrap().remove("last_used");
+        let old: Vault = serde_json::from_value(old).unwrap();
+        assert_eq!(old.last_used, 0);
+        let s: Settings = serde_json::from_str(r#"{"signOutWhenUnused": true}"#).unwrap();
+        assert!(s.sign_out_when_unused);
+        assert!(!Settings::default().sign_out_when_unused);
+    }
+
+    #[test]
+    fn removed_sites_are_sorted_and_deduplicated() {
+        let s = Settings {
+            removed_sites: vec![Service::ChatGpt, Service::Instagram, Service::ChatGpt],
+            ..Settings::default()
+        }
+        .sanitized();
+        assert_eq!(s.removed_sites, vec![Service::Instagram, Service::ChatGpt]);
+        assert_eq!(s.sites(), vec![Service::Facebook, Service::Telegram]);
+        assert!(s.is_removed(Service::ChatGpt) && !s.is_removed(Service::Telegram));
+        assert_eq!(s.site_or_first(Service::ChatGpt), Service::Facebook);
+        assert_eq!(s.site_or_first(Service::Telegram), Service::Telegram);
+        assert_eq!(Settings::default().sites(), Service::ALL.to_vec(), "every site is on by default");
+    }
+
+    #[test]
+    fn removed_sites_load_from_the_ui_and_old_vaults() {
+        let s: Settings = serde_json::from_str(r#"{"removedSites": ["chatgpt"]}"#).unwrap();
+        assert_eq!(s.removed_sites, vec![Service::ChatGpt]);
+        let old: Settings = serde_json::from_str(r#"{"autoLockMinutes": 5}"#).unwrap();
+        assert!(old.removed_sites.is_empty());
+        assert!(serde_json::from_str::<Settings>(r#"{"removedSites": ["myspace"]}"#).is_err());
+        let all = Settings { removed_sites: Service::ALL.to_vec(), ..Settings::default() };
+        assert!(all.sites().is_empty());
+        assert_eq!(all.site_or_first(Service::Telegram), Service::Telegram);
+    }
+
+    #[test]
+    fn messenger_history_needs_stay_signed_in() {
+        let on = Settings { keep_messenger_history: true, ..Settings::default() };
+        assert!(on.keeps_messenger_history());
+        let signed_out = Settings { remember_sessions: false, ..on.clone() };
+        assert!(!signed_out.keeps_messenger_history(), "Stay signed in off keeps nothing on disk");
+        let removed = Settings { removed_sites: vec![Service::Facebook], ..on.clone() };
+        assert!(!removed.keeps_messenger_history(), "a removed Facebook keeps nothing on disk");
+        let s: Settings = serde_json::from_str(r#"{"keepMessengerHistory": true}"#).unwrap();
+        assert!(s.keep_messenger_history);
+        let old: Settings = serde_json::from_str(r#"{"autoLockMinutes": 5}"#).unwrap();
+        assert!(!old.keep_messenger_history, "vaults from before the setting keep history in memory");
     }
 
     #[test]

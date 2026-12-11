@@ -46,6 +46,8 @@ const SLEEP_GAP: Duration = Duration::from_secs(20);
 const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 \
                           (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 const STORAGE_TIMEOUT: Duration = Duration::from_secs(3);
+const STORE_REMOVE_TRIES: u32 = 10;
+const STORE_REMOVE_WAIT: Duration = Duration::from_millis(500);
 const PAUSE_MEDIA: &str = "document.querySelectorAll('video,audio').forEach(function(m){try{m.pause()}catch(e){}})";
 
 type Res<T> = Result<T, String>;
@@ -66,6 +68,7 @@ struct Chatly {
     sessions: Mutex<()>,
     modal: AtomicBool,
     exiting: AtomicBool,
+    macos_major: u32,
 }
 
 fn relock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -100,6 +103,10 @@ fn state(app: &AppHandle) -> Arc<Chatly> {
 
 fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn removed_error() -> String {
+    "That site is removed from Chatly. Add it back in Settings → Accounts.".into()
 }
 
 fn locked_error() -> String {
@@ -199,15 +206,23 @@ fn unread_count(title: &str) -> u32 {
         .unwrap_or(0)
 }
 
-fn content_webview(app: &AppHandle, svc: Service, restore: Option<String>) -> WebviewBuilder<Wry> {
+fn content_webview(
+    app: &AppHandle,
+    svc: Service,
+    restore: Option<String>,
+    disk_store: Option<[u8; 16]>,
+) -> WebviewBuilder<Wry> {
     let for_popups = app.clone();
     let for_badges = app.clone();
     let for_downloads = app.clone();
     let mut builder =
         WebviewBuilder::new(svc.label(), WebviewUrl::External(Url::parse("about:blank").expect("static URL")))
-            .incognito(true)
+            .incognito(disk_store.is_none())
             .user_agent(USER_AGENT)
             .initialization_script(svc.content_script());
+    if let Some(id) = disk_store {
+        builder = builder.data_store_identifier(id);
+    }
     if let Some(script) = restore {
         builder = builder.initialization_script(script);
     }
@@ -246,10 +261,15 @@ fn ensure_webview(app: &AppHandle, svc: Service) -> Res<()> {
     if app.get_webview(svc.label()).is_some() {
         return Ok(());
     }
+    if st.inner().vault.as_ref().is_some_and(|v| v.settings.is_removed(svc)) {
+        return Err(removed_error());
+    }
     let key = st.key().clone();
-    let (cookies, saved) = {
+    let (cookies, saved, disk_store) = {
         let i = st.inner();
-        match (key, &i.vault) {
+        let keep = i.vault.as_ref().is_some_and(|v| v.settings.keeps_messenger_history());
+        let disk_store = svc.disk_store(keep, st.macos_major);
+        let (cookies, saved) = match (key, &i.vault) {
             (Some(key), Some(v)) => (
                 v.read_sessions(&key)
                     .ok()
@@ -261,7 +281,8 @@ fn ensure_webview(app: &AppHandle, svc: Service) -> Res<()> {
                     .unwrap_or_default(),
             ),
             _ => (Vec::new(), SiteStorage::new()),
-        }
+        };
+        (cookies, saved, disk_store)
     };
     let restore = svc
         .storage_origin()
@@ -273,7 +294,7 @@ fn ensure_webview(app: &AppHandle, svc: Service) -> Res<()> {
     }
     drop(saved);
     let win = app.get_window(MAIN).ok_or("Chatly's window is gone.")?;
-    let child = content_webview(app, svc, restore);
+    let child = content_webview(app, svc, restore, disk_store);
     let wv = win
         .add_child(child, LogicalPosition::new(RAIL_WIDTH, 0.0), LogicalSize::new(1.0, 1.0))
         .map_err(|e| e.to_string())?;
@@ -333,6 +354,7 @@ fn save_sessions(app: &AppHandle) {
     }
     let mut i = st.inner();
     let Some(v) = i.vault.as_mut() else { return };
+    v.mark_used(unix_now());
     if remember {
         let mut sessions = v.read_sessions(&key).unwrap_or_default();
         for (svc, cookies) in fresh {
@@ -406,11 +428,17 @@ fn finish_unlock(app: &AppHandle, key: Key) -> Res<Status> {
         i.overlay = false;
         if let Some(v) = i.vault.as_mut() {
             v.record_success();
+            v.mark_used(unix_now());
         }
         st.persist(&i);
     }
     st.touch();
-    let active = st.inner().active;
+    let active = {
+        let mut i = st.inner();
+        let active = i.vault.as_ref().map_or(i.active, |v| v.settings.site_or_first(i.active));
+        i.active = active;
+        active
+    };
     ensure_webview(app, active)?;
     layout(app);
     push_state(app);
@@ -465,15 +493,117 @@ fn disable_touch_id(app: &AppHandle) {
     push_state(app);
 }
 
+fn macos_major(version: &str) -> u32 {
+    version
+        .trim()
+        .split('.')
+        .next()
+        .and_then(|major| major.parse().ok())
+        .unwrap_or(0)
+}
+
+fn running_macos_major() -> u32 {
+    std::process::Command::new("/usr/bin/sw_vers")
+        .arg("-productVersion")
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| macos_major(&String::from_utf8_lossy(&out.stdout)))
+        .unwrap_or(0)
+}
+
+fn remove_disk_store(app: &AppHandle) {
+    if state(app).macos_major < services::DISK_STORE_MIN_MACOS {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        for _ in 0..STORE_REMOVE_TRIES {
+            let ids = tauri::async_runtime::block_on(app.fetch_data_store_identifiers());
+            match ids {
+                Ok(ids) if !ids.contains(&services::FACEBOOK_STORE) => return,
+                Ok(_) => {
+                    if tauri::async_runtime::block_on(app.remove_data_store(services::FACEBOOK_STORE)).is_ok() {
+                        return;
+                    }
+                }
+                Err(_) => return,
+            }
+            std::thread::sleep(STORE_REMOVE_WAIT);
+        }
+        eprintln!("chatly: couldn't delete Facebook's saved browsing data");
+    });
+}
+
+fn rebuild_facebook(app: &AppHandle) -> Res<()> {
+    let st = state(app);
+    let fb = Service::Facebook;
+    save_sessions(app);
+    {
+        let _sessions = relock(&st.sessions);
+        if let Some(wv) = app.get_webview(fb.label()) {
+            let _ = wv.close();
+        }
+        st.inner().open.remove(&fb);
+    }
+    let (keep, active) = {
+        let i = st.inner();
+        (i.vault.as_ref().is_some_and(|v| v.settings.keeps_messenger_history()), i.active)
+    };
+    if !keep {
+        remove_disk_store(app);
+    }
+    if active == fb {
+        ensure_webview(app, fb)?;
+        layout(app);
+    }
+    Ok(())
+}
+
+fn sign_out_if_unused(app: &AppHandle) {
+    let st = state(app);
+    let now = unix_now();
+    if !st.inner().vault.as_ref().is_some_and(|v| v.unused_too_long(now)) {
+        return;
+    }
+    let _sessions = relock(&st.sessions);
+    let open: Vec<Service> = {
+        let mut i = st.inner();
+        i.locked = true;
+        i.overlay = false;
+        i.open.drain().collect()
+    };
+    for svc in open {
+        if let Some(wv) = app.get_webview(svc.label()) {
+            let _ = wv.clear_all_browsing_data();
+            let _ = wv.close();
+        }
+    }
+    {
+        let mut k = st.key();
+        let mut i = st.inner();
+        *k = None;
+        if i.vault.as_mut().is_some_and(|v| v.expire_if_unused(now)) {
+            eprintln!("chatly: unused for too long, signed out of every site");
+        }
+        st.persist(&i);
+    }
+    remove_disk_store(app);
+    layout(app);
+    push_state(app);
+}
+
 fn erase_everything_now(app: &AppHandle) {
     let st = state(app);
     let _sessions = relock(&st.sessions);
     let open: Vec<Service> = st.inner().open.drain().collect();
     for svc in open {
         if let Some(wv) = app.get_webview(svc.label()) {
+            let _ = wv.clear_all_browsing_data();
             let _ = wv.close();
         }
     }
+    remove_disk_store(app);
     biometric::forget();
     if let Err(e) = std::fs::remove_file(&st.vault_path) {
         if e.kind() != std::io::ErrorKind::NotFound {
@@ -604,6 +734,9 @@ fn select(app: &AppHandle, svc: Service) -> Res<()> {
         let mut i = st.inner();
         if i.vault.is_none() || i.locked {
             return Err(locked_error());
+        }
+        if i.vault.as_ref().is_some_and(|v| v.settings.is_removed(svc)) {
+            return Err(removed_error());
         }
         i.active = svc;
         i.overlay = false;
@@ -761,10 +894,19 @@ async fn set_overlay(app: AppHandle, open: bool) -> Res<Status> {
 async fn update_settings(app: AppHandle, settings: Settings) -> Res<Status> {
     let st = require_unlocked(&app)?;
     let settings = settings.sanitized();
-    let was_remembering = {
+    if settings.sites().is_empty() {
+        return Err("Keep at least one site in Chatly.".into());
+    }
+    let (was_remembering, was_keeping_history, newly_removed) = {
         let mut i = st.inner();
         let v = i.vault.as_mut().ok_or_else(locked_error)?;
-        let was = v.settings.remember_sessions;
+        let newly_removed: Vec<Service> = settings
+            .removed_sites
+            .iter()
+            .copied()
+            .filter(|svc| !v.settings.is_removed(*svc))
+            .collect();
+        let was = (v.settings.remember_sessions, v.settings.keeps_messenger_history(), newly_removed);
         v.settings = settings.clone();
         if !settings.remember_sessions {
             v.forget_sessions();
@@ -777,6 +919,27 @@ async fn update_settings(app: AppHandle, settings: Settings) -> Res<Status> {
     }
     if settings.remember_sessions && !was_remembering {
         save_sessions(&app);
+    }
+    for svc in newly_removed {
+        forget_site(&app, svc)?;
+    }
+    let switched = {
+        let mut i = st.inner();
+        let next = settings.site_or_first(i.active);
+        let switched = next != i.active;
+        i.active = next;
+        if let Some(v) = i.vault.as_mut() {
+            v.last_service = next;
+        }
+        st.persist(&i);
+        switched.then_some(next)
+    };
+    if let Some(next) = switched {
+        ensure_webview(&app, next)?;
+        layout(&app);
+    }
+    if settings.keeps_messenger_history() != was_keeping_history {
+        rebuild_facebook(&app)?;
     }
     Ok(status_of(&app))
 }
@@ -838,9 +1001,21 @@ async fn set_touch_id(app: AppHandle, enabled: bool) -> Res<Status> {
 #[tauri::command]
 async fn sign_out(app: AppHandle, service: Service) -> Res<Status> {
     let st = require_unlocked(&app)?;
+    forget_site(&app, service)?;
+    let active = st.inner().active;
+    if active == service {
+        ensure_webview(&app, service)?;
+        layout(&app);
+    }
+    Ok(status_of(&app))
+}
+
+fn forget_site(app: &AppHandle, service: Service) -> Res<()> {
+    let st = state(app);
     {
         let _sessions = relock(&st.sessions);
         if let Some(wv) = app.get_webview(service.label()) {
+            let _ = wv.clear_all_browsing_data();
             let _ = wv.close();
         }
         let key = st.key().clone();
@@ -860,12 +1035,11 @@ async fn sign_out(app: AppHandle, service: Service) -> Res<Status> {
         }
         st.persist(&i);
     }
-    let active = st.inner().active;
-    if active == service {
-        ensure_webview(&app, service)?;
-        layout(&app);
+    let keeps_history = st.inner().vault.as_ref().is_some_and(|v| v.settings.keeps_messenger_history());
+    if service == Service::Facebook && !keeps_history {
+        remove_disk_store(app);
     }
-    Ok(status_of(&app))
+    Ok(())
 }
 
 #[tauri::command]
@@ -890,6 +1064,7 @@ fn spawn_guard(app: AppHandle) {
             let now = SystemTime::now();
             let gap = now.duration_since(last_tick).unwrap_or_default();
             last_tick = now;
+            sign_out_if_unused(&app);
 
             let settings = {
                 let i = st.inner();
@@ -958,6 +1133,7 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         .item(&item("svc:instagram", "Instagram", "CmdOrCtrl+1")?)
         .item(&item("svc:facebook", "Facebook", "CmdOrCtrl+2")?)
         .item(&item("svc:telegram", "Telegram", "CmdOrCtrl+3")?)
+        .item(&item("svc:chatgpt", "ChatGPT", "CmdOrCtrl+4")?)
         .separator()
         .item(&item("nav:messages", "Messages", "CmdOrCtrl+Shift+M")?)
         .item(&item("nav:home", "Home", "CmdOrCtrl+Shift+H")?)
@@ -1043,7 +1219,7 @@ fn main() {
             let data_dir = app.path().app_data_dir()?;
             make_private_dir(&data_dir)?;
             let vault_path = data_dir.join("vault.json");
-            let vault = match Vault::load(&vault_path) {
+            let mut vault = match Vault::load(&vault_path) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("chatly: {e}");
@@ -1054,6 +1230,14 @@ fn main() {
             };
             let hide_from_capture = vault.as_ref().is_none_or(|v| v.settings.hide_from_capture);
             let active = vault.as_ref().map(|v| v.last_service).unwrap_or_default();
+            let expired = vault.as_mut().is_some_and(|v| v.expire_if_unused(unix_now()));
+            if let (true, Some(v)) = (expired, &vault) {
+                eprintln!("chatly: unused for too long, signed out of every site");
+                if let Err(e) = v.save(&vault_path) {
+                    eprintln!("chatly: couldn't save the vault: {e}");
+                }
+            }
+            let keeps_history = !expired && vault.as_ref().is_some_and(|v| v.settings.keeps_messenger_history());
             app.manage(Arc::new(Chatly {
                 vault_path,
                 inner: Mutex::new(Inner { vault, locked: true, overlay: false, active, open: HashSet::new() }),
@@ -1062,7 +1246,11 @@ fn main() {
                 sessions: Mutex::new(()),
                 modal: AtomicBool::new(false),
                 exiting: AtomicBool::new(false),
+                macos_major: running_macos_major(),
             }));
+            if !keeps_history {
+                remove_disk_store(&handle);
+            }
 
             app.set_menu(build_menu(&handle)?)?;
 
@@ -1113,6 +1301,29 @@ mod tests {
         assert_eq!(unread_count("(99+) Facebook"), 99);
         assert_eq!(unread_count("Instagram"), 0);
         assert_eq!(unread_count("Messenger (2)"), 0);
+    }
+
+    #[test]
+    fn every_site_has_its_controls_in_the_ui() {
+        let html = include_str!("../../ui/index.html");
+        for svc in Service::ALL {
+            let id = svc.id();
+            for attr in ["data-service", "data-signout", "data-remove"] {
+                assert_eq!(html.matches(&format!("{attr}=\"{id}\"")).count(), 1, "{attr} for {id}");
+            }
+        }
+        assert_eq!(html.matches("data-remove=").count(), Service::ALL.len());
+    }
+
+    #[test]
+    fn macos_versions_parse_to_their_major_number() {
+        assert_eq!(macos_major("14.6.1\n"), 14);
+        assert_eq!(macos_major("13.0"), 13);
+        assert_eq!(macos_major("26.2"), 26);
+        assert_eq!(macos_major("15"), 15);
+        assert_eq!(macos_major(""), 0);
+        assert_eq!(macos_major("not a version"), 0);
+        assert_eq!(macos_major("-14.0"), 0);
     }
 
     #[test]

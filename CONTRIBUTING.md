@@ -161,6 +161,7 @@ The UI never keeps state of its own. Rust sends it a `Status` (phase `"setup"`, 
 - **Unlock** (`finish_unlock`): stores the key, clears the failure counter, creates the active site's webview, lays out, focuses the site.
 - **Lock** (`lock_now`): sets `locked`, pauses media, hides the sites, moves focus to the shell (so typing lands on the lock screen, not in a hidden chat), then on a background thread saves cookies and site storage and drops the key. The key is dropped only if Chatly is still locked when the save finishes.
 - **Auto-lock** (`spawn_guard`): a thread that ticks every second while unlocked. Depending on settings, it locks on screen lock or sleep (a gap of more than 20 s between ticks means the Mac slept), and on minimize or hide. It always locks when idle longer than the setting, and saves cookies every 10 minutes. Lock-on-blur isn't here: it's the `WindowEvent::Focused(false)` case in `on_window_event`.
+- **Sign out when unused** (`sign_out_if_unused`): every tick, locked or not, it checks `Vault::unused_too_long`. `last_used` moves forward on every unlock (`finish_unlock`) and every save (`save_sessions`), and only forward (`mark_used`). When 10 days have passed with the setting on, it locks, closes and clears every site webview, drops the key, and calls `Vault::expire_if_unused`, which forgets the sessions and resets `last_used` to 0 so it fires once until the next unlock. `main()` runs `expire_if_unused` on the loaded vault before anything else.
 
 ### Cookies and the vault
 
@@ -177,7 +178,7 @@ password ──Argon2id──▶ KEK ──unwraps──▶ data key ──XChaC
 
 ### Site storage
 
-Some sites keep their sign-in in `localStorage` instead of cookies. Telegram Web stores its auth keys there (`account1`, `user_auth`, `dc`, `dcN_auth_key`), so saving cookies alone would sign you out of Telegram on every launch. A site opts in with `Service::storage_origin()`. Instagram and Facebook return `None` and are unchanged.
+Some sites keep their sign-in in `localStorage` instead of cookies. Telegram Web stores its auth keys there (`account1`, `user_auth`, `dc`, `dcN_auth_key`), so saving cookies alone would sign you out of Telegram on every launch. A site opts in with `Service::storage_origin()`. Instagram, Facebook and ChatGPT return `None` and are unchanged.
 
 - **Saving.** For each open site with a storage origin, `save_sessions` calls `read_site_storage`. It runs `storage::read_script` with `Webview::eval_with_callback` and waits up to 3 s on a channel. The script returns `''` unless `location.origin` is the site's origin, skips items over 32 KiB, and always returns a string primitive (`''+JSON.stringify(…)` inside `try`). That matters: wry `unwrap()`s the conversion of the result, so a non-JSON value would crash Chatly. `storage::parse` decodes the result twice (a JSON string, then a string-to-string map) and enforces the caps again in Rust: 32 KiB per item and 512 KiB in all, kept in key order. If anything fails (timeout, wrong origin, bad JSON), the copy already in the vault is kept.
 - **Storing.** `vault.storage` is a separate sealed field (`Storage`: site id → key → value) with its own associated data. "Stay signed in" off, sign-out and erase clear it together with the cookies (`Vault::forget_sessions`, `sign_out`).
@@ -185,7 +186,7 @@ Some sites keep their sign-in in `localStorage` instead of cookies. Telegram Web
 
 ### Links
 
-- Each site has two domain lists in `services.rs`. `domains()` may load inside its webview. `link_domains()` is a superset whose links the page handles itself. Instagram and Facebook both use `META_DOMAINS` for both. Telegram loads only `web.telegram.org`, but leaves `t.me`, `telegram.me` and `telegram.dog` links to Telegram Web, which opens them inside Telegram.
+- Each site has two domain lists in `services.rs`. `domains()` may load inside its webview. `link_domains()` is a superset whose links the page handles itself. Instagram and Facebook both use `META_DOMAINS` for both. Telegram loads only `web.telegram.org`, but leaves `t.me`, `telegram.me` and `telegram.dog` links to Telegram Web, which opens them inside Telegram. ChatGPT uses `OPENAI_DOMAINS` (`chatgpt.com`, `openai.com`, `oaistatic.com`, `oaiusercontent.com`) for both. Its sign-in with Google, Apple or Microsoft would need those companies' sign-in pages inside the ChatGPT view, so they stay out, and those sign-in buttons open in the browser.
 - `content.js` catches clicks on links outside `link_domains()` and turns them into `window.open`. `Service::content_script()` fills its `__CHATLY_LINK_DOMAINS__` placeholder with the site's list, as JSON.
 - `on_new_window` → `open_popup`: Meta's redirect links (`l.instagram.com`, `l.facebook.com`, …) are unwrapped. URLs the site owns (`Service::owns`) load in place. Other `http(s)` URLs go to `open_in_browser`, which strips tracking parameters, asks (if `confirm_links` is on), and runs `/usr/bin/open`.
 - `on_navigation` → `services::allowed_in_app(svc, url)` blocks everything else from loading in that site's webview, including in iframes. A `blob:` URL must belong to the same site. Captcha frames are allowed for every site.
@@ -207,7 +208,7 @@ Each rule exists because breaking it causes a real security or reliability bug.
 
 7. **Wrap passwords and keys in `Zeroizing`** as soon as they arrive (see `setup`, `unlock`, `change_password`).
 8. **Never log secrets.** No passwords, keys, cookie values or cookie names in `eprintln!`. Debug-only diagnostics go behind `#[cfg(debug_assertions)]`.
-9. **Nothing unencrypted goes to disk** except the settings, counters and last site already in `vault.json`. No caches, no logs, no WebKit persistent stores. Site storage goes only into the sealed `storage` field.
+9. **Nothing unencrypted goes to disk** except the settings, counters and last site already in `vault.json`, and Facebook's WebKit store while the user has turned on **Keep Messenger chat history on this Mac**. No caches, no logs, no other WebKit persistent stores. Site storage goes only into the sealed `storage` field. A persistent store is only ever chosen by `Service::disk_store`, which returns one for Facebook alone, only with the setting and **Stay signed in** both on, and only on macOS 14 or later (on macOS 13 wry would fall back to the app's shared default store, which can't be deleted by id). Whenever the setting is off, `remove_disk_store` deletes the store: at startup, when the setting is turned off, on Facebook sign-out and on erase.
 
 **Concurrency**
 
@@ -401,7 +402,7 @@ Example: a checkbox `pause_on_switch`.
 
 Only do this when a site's page breaks because a domain it needs is blocked. With `cargo run`, blocked navigations print `chatly: blocked a frame navigation to …` in the terminal.
 
-1. Add the registrable domain (no `www.`, no scheme) to that site's list in `src-tauri/src/services.rs`: `META_DOMAINS` for Instagram and Facebook, `TELEGRAM_DOMAINS` for Telegram. Subdomains are included automatically. Add it to the site's link list too (`TELEGRAM_LINK_DOMAINS`; the Meta sites use one list for both). `content.js` picks it up on its own (rule 4).
+1. Add the registrable domain (no `www.`, no scheme) to that site's list in `src-tauri/src/services.rs`: `META_DOMAINS` for Instagram and Facebook, `TELEGRAM_DOMAINS` for Telegram, `OPENAI_DOMAINS` for ChatGPT. Subdomains are included automatically. Add it to the site's link list too (`TELEGRAM_LINK_DOMAINS`; the Meta sites use one list for both). `content.js` picks it up on its own (rule 4).
 2. If the site only needs it inside frames for login challenges, add it to `CAPTCHA_DOMAINS` instead. That list is allowed for every site.
 3. If the site only needs its links handled by the page (like Telegram's `t.me`), add it to the link list alone, not to the site's domains.
 4. Add tests in `services.rs`, under `meta_hosts`, `telegram_hosts` or `in_app_rules`: one URL that must pass, and lookalikes that must fail (`https://newdomain.com.evil.example/`, `https://notnewdomain.com/`). If the domain belongs to one site, check in `sites_stay_apart` that the other sites still refuse it.
@@ -412,11 +413,11 @@ Only do this when a site's page breaks because a domain it needs is blocked. Wit
 
 ### Add a site
 
-Example: adding Threads. Telegram was added this way, so its code is a complete example. Do the steps in order. The compiler flags most places you miss, because every `match` on `Service` must cover the new variant.
+Example: adding Threads. Telegram and ChatGPT were added this way, so their code is a complete example. Do the steps in order. The compiler flags most places you miss, because every `match` on `Service` must cover the new variant.
 
 1. **`src-tauri/src/services.rs`**
    - Add the variant: `Threads,` to `enum Service`. Its serialized id is the variant name in lowercase (`"threads"`).
-   - Add it to `ALL`, and change the array length: `pub const ALL: [Service; 4] = [Service::Instagram, Service::Facebook, Service::Telegram, Service::Threads];`
+   - Add it to `ALL`, and change the array length: `pub const ALL: [Service; 5] = [Service::Instagram, Service::Facebook, Service::Telegram, Service::ChatGpt, Service::Threads];`
    - `id()`: `Service::Threads => "threads",`. This must equal the lowercase variant name, because the UI, the menu ids and the saved sessions all use it.
    - `label()`: `Service::Threads => "svc-threads",`
    - `home()` and `messages()`: the site's URLs. If the site has no messages page, return its home.
@@ -424,7 +425,7 @@ Example: adding Threads. Telegram was added this way, so its code is a complete 
    - `storage_origin()`: `None` if the site keeps its sign-in in cookies. If it keeps it in `localStorage` (check the Application tab of the developer tools after signing in, then delete the cookies and reload), return its origin, such as `Some("https://www.threads.net")`. See [Site storage](#site-storage).
    - `unread_in_title()`: `true` only if the page title starts with the unread count, as in `(3) Instagram`.
    - If the site wraps outbound links in a redirect, add its host to `unwrap_link_shim`.
-2. **`src-tauri/src/main.rs`**, in `build_menu`, View submenu: `.item(&item("svc:threads", "Threads", "CmdOrCtrl+4")?)`. `on_menu` handles `svc:` ids already.
+2. **`src-tauri/src/main.rs`**, in `build_menu`, View submenu: `.item(&item("svc:threads", "Threads", "CmdOrCtrl+5")?)`. `on_menu` handles `svc:` ids already.
 3. **`ui/index.html`**
    - An icon in the `<defs>` sprite sheet. Draw your own simple 24×24 line icon: don't copy the site's logo, which is a trademark.
 
@@ -434,24 +435,29 @@ Example: adding Threads. Telegram was added this way, so its code is a complete 
      </symbol>
      ```
 
-   - A rail button after the Telegram one. `data-service` is the id:
+   - A rail button after the ChatGPT one. `data-service` is the id:
 
      ```html
-     <button class="svc" type="button" data-service="threads" data-name="Threads" title="Threads (⌘4)" aria-label="Threads">
+     <button class="svc" type="button" data-service="threads" data-name="Threads" title="Threads (⌘5)" aria-label="Threads">
        <svg><use href="#i-threads"/></svg><span class="badge" hidden></span>
      </button>
      ```
 
-   - A sign-out row in the Accounts card:
+   - A row in the Accounts card with **Sign out** and **Remove** buttons:
 
      ```html
      <div class="row">
        <div class="row-text account"><svg><use href="#i-threads"/></svg><label>Threads</label></div>
-       <button class="secondary small" type="button" data-signout="threads">Sign out</button>
+       <div class="row-actions">
+         <button class="secondary small" type="button" data-signout="threads">Sign out</button>
+         <button class="secondary small" type="button" data-remove="threads">Remove</button>
+       </div>
      </div>
      ```
 
-   `app.js` wires up `.svc` and `[data-signout]` buttons on its own. Selecting, badges, sign-out and saved sessions all work from the id.
+     The `every_site_has_its_controls_in_the_ui` test checks each site has a `data-service`, `data-signout` and `data-remove`.
+
+   `app.js` wires up `.svc`, `[data-signout]` and `[data-remove]` buttons on its own. Selecting, badges, sign-out and saved sessions all work from the id.
 4. **Optional**: add the site's host to the list in `netcheck::run` so the Work laptop check tests its certificate too.
 5. **Docs**: update the README (title line, rail table, shortcuts, limits) and the disclaimer if the site belongs to another company.
 
@@ -519,7 +525,7 @@ cargo test
 | Area | Tests |
 |---|---|
 | `vault.rs` | Password round trip and rejection, the KDF parameters, a fresh salt, key and nonce every time, sessions and site storage encrypted and bound to the key, tampering detected, encrypted fields can't be swapped (sessions and storage included), damaged fields are errors and not crashes, password change keeps data, lockout timing, settings defaults and clamping, older vaults and unknown last sites still load, the vault file is mode 600 and loads back, cookie expiry and attributes, cookie domain dot |
-| `services.rs` | Site ids and labels, Meta and Telegram hosts and lookalikes, the in-app allowlist per site, sites can't load each other, captcha hosts, special URL schemes, link domains cover domains, link unwrapping, tracking removal, and rule 4 (each site's `content.js` gets exactly its `link_domains()`, and the file hard-codes none) |
+| `services.rs` | Site ids and labels, Meta, Telegram and OpenAI hosts and lookalikes, which site may get a disk store, the in-app allowlist per site, sites can't load each other, captcha hosts, special URL schemes, link domains cover domains, link unwrapping, tracking removal, and rule 4 (each site's `content.js` gets exactly its `link_domains()`, and the file hard-codes none) |
 | `storage.rs` | Parsing what the read script returns, unusable results, per-item and total caps, origin checks, values with quotes, backslashes and `</script>` survive the restore script |
 | `main.rs` | Unread count parsing, duration text, password length in characters, rule 1 (only the local shell has a capability, `withGlobalTauri` is off, the CSP is strict) and rule 2 (every command is in `build.rs`, `generate_handler!` and `shell.json`) |
 | `netcheck.rs` | Certificate errors count as interception, network errors don't |
@@ -551,6 +557,9 @@ Before a pull request that touches locking, Touch ID, links or the window, run t
 - [ ] Clicking a link to another site asks first, then opens in the browser without tracking parameters.
 - [ ] Quit and reopen: still signed in to every site.
 - [ ] Sign in to Telegram by QR code. Lock and unlock, then quit and reopen: still signed in. Sign out of Telegram in Settings: only Telegram is signed out.
+- [ ] Sign in to ChatGPT with an email address. Quit and reopen: still signed in. Sign out of ChatGPT in Settings: only ChatGPT is signed out.
+- [ ] Remove ChatGPT in Settings → Accounts while it's open: its rail icon goes, Chatly switches to another site, and ⌘4 does nothing. Quit and reopen: still removed. Add it back: it returns, signed out. With only one site left, its **Remove** button is disabled.
+- [ ] On macOS 14 or later, turn on **Keep Messenger chat history on this Mac**, open Facebook Messages and restore chat history with your PIN. Quit and reopen: no PIN prompt. Turn the setting off: Facebook reloads, and after a relaunch it asks for the PIN again. With the setting on, sign out of Facebook in Settings: signed out.
 
 ### Continuous integration
 

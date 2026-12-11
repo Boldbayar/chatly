@@ -10,6 +10,10 @@ Chatly has no published releases yet.
 
 - Password lock (Argon2id) and an encrypted vault (XChaCha20-Poly1305) for Instagram and Facebook sessions.
 - Telegram, through Telegram Web A (⌘3). Its sign-in, which Telegram keeps in local storage, is saved in the encrypted vault with the cookies.
+- ChatGPT, through chatgpt.com (⌘4). Its sign-in is kept in cookies, saved in the encrypted vault like the other sites. Cloudflare's challenge pages (`challenges.cloudflare.com`) are allowed alongside the other captcha hosts, and the Work laptop check also tests chatgpt.com.
+- **Settings → Accounts → Remove / Add** for each site. Removing a site hides its rail icon, turns off its shortcut, and signs out of it, deleting its saved data. The list is the `removedSites` setting; at least one site always stays.
+- **Settings → Privacy → Sign out after 10 days unused**, off by default. If Chatly isn't unlocked for 10 days, it deletes every site's saved sessions and Facebook's saved browsing data, at launch or while it runs locked. The vault records the last-used time in a new `last_used` field; older vaults load with it unset and start counting at the next unlock.
+- **Settings → Privacy → Keep Messenger chat history on this Mac**, off by default. On macOS 14 or later it gives Facebook a persistent WebKit store, so Messenger stops asking for your PIN to restore end-to-end encrypted chat history on every launch. That store is saved on disk without Chatly's encryption, and is deleted when the setting is turned off, on Facebook sign-out and on erase.
 - Optional Touch ID unlock.
 - Auto-lock on idle, screen lock, sleep, minimize and hide, and optionally on app switch.
 - Isolated, in-memory WebKit views for each site, with outbound links confirmed and stripped of tracking parameters.

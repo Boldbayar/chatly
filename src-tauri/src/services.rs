@@ -8,19 +8,26 @@ pub enum Service {
     Instagram,
     Facebook,
     Telegram,
+    ChatGpt,
 }
+
+pub const FACEBOOK_STORE: [u8; 16] =
+    [0xa6, 0x0d, 0x34, 0xd5, 0xa6, 0xca, 0x43, 0x36, 0x95, 0x15, 0x06, 0x0a, 0x96, 0x44, 0xd4, 0x5a];
+
+pub const DISK_STORE_MIN_MACOS: u32 = 14;
 
 const CONTENT_SCRIPT: &str = include_str!("content.js");
 const LINK_DOMAINS_SLOT: &str = "__CHATLY_LINK_DOMAINS__";
 
 impl Service {
-    pub const ALL: [Service; 3] = [Service::Instagram, Service::Facebook, Service::Telegram];
+    pub const ALL: [Service; 4] = [Service::Instagram, Service::Facebook, Service::Telegram, Service::ChatGpt];
 
     pub fn id(self) -> &'static str {
         match self {
             Service::Instagram => "instagram",
             Service::Facebook => "facebook",
             Service::Telegram => "telegram",
+            Service::ChatGpt => "chatgpt",
         }
     }
 
@@ -33,6 +40,7 @@ impl Service {
             Service::Instagram => "svc-instagram",
             Service::Facebook => "svc-facebook",
             Service::Telegram => "svc-telegram",
+            Service::ChatGpt => "svc-chatgpt",
         }
     }
 
@@ -41,6 +49,7 @@ impl Service {
             Service::Instagram => "https://www.instagram.com/",
             Service::Facebook => "https://www.facebook.com/",
             Service::Telegram => "https://web.telegram.org/a/",
+            Service::ChatGpt => "https://chatgpt.com/",
         };
         Url::parse(url).expect("static URL")
     }
@@ -50,6 +59,7 @@ impl Service {
             Service::Instagram => "https://www.instagram.com/direct/inbox/",
             Service::Facebook => "https://www.facebook.com/messages/",
             Service::Telegram => "https://web.telegram.org/a/",
+            Service::ChatGpt => "https://chatgpt.com/",
         };
         Url::parse(url).expect("static URL")
     }
@@ -58,6 +68,7 @@ impl Service {
         match self {
             Service::Instagram | Service::Facebook => META_DOMAINS,
             Service::Telegram => TELEGRAM_DOMAINS,
+            Service::ChatGpt => OPENAI_DOMAINS,
         }
     }
 
@@ -65,6 +76,7 @@ impl Service {
         match self {
             Service::Instagram | Service::Facebook => META_DOMAINS,
             Service::Telegram => TELEGRAM_LINK_DOMAINS,
+            Service::ChatGpt => OPENAI_DOMAINS,
         }
     }
 
@@ -74,15 +86,20 @@ impl Service {
 
     pub fn storage_origin(self) -> Option<&'static str> {
         match self {
-            Service::Instagram | Service::Facebook => None,
+            Service::Instagram | Service::Facebook | Service::ChatGpt => None,
             Service::Telegram => Some("https://web.telegram.org"),
         }
+    }
+
+    pub fn disk_store(self, keep_messenger_history: bool, macos_major: u32) -> Option<[u8; 16]> {
+        let supported = macos_major >= DISK_STORE_MIN_MACOS;
+        (self == Service::Facebook && keep_messenger_history && supported).then_some(FACEBOOK_STORE)
     }
 
     pub fn unread_in_title(self) -> bool {
         match self {
             Service::Instagram | Service::Facebook => true,
-            Service::Telegram => false,
+            Service::Telegram | Service::ChatGpt => false,
         }
     }
 
@@ -110,7 +127,10 @@ const TELEGRAM_DOMAINS: &[&str] = &["web.telegram.org"];
 
 const TELEGRAM_LINK_DOMAINS: &[&str] = &["web.telegram.org", "t.me", "telegram.me", "telegram.dog"];
 
-const CAPTCHA_DOMAINS: &[&str] = &["recaptcha.net", "hcaptcha.com", "arkoselabs.com", "funcaptcha.com"];
+const OPENAI_DOMAINS: &[&str] = &["chatgpt.com", "openai.com", "oaistatic.com", "oaiusercontent.com"];
+
+const CAPTCHA_DOMAINS: &[&str] =
+    &["recaptcha.net", "hcaptcha.com", "arkoselabs.com", "funcaptcha.com", "challenges.cloudflare.com"];
 
 fn host_in(host: &str, domain: &str) -> bool {
     host == domain || host.strip_suffix(domain).is_some_and(|rest| rest.ends_with('.'))
@@ -197,6 +217,55 @@ mod tests {
         assert!(!tg.owns(&u("https://web.telegram.org.evil.example/")));
         assert!(!tg.owns(&u("https://notweb.telegram.org/")));
         assert!(!tg.owns(&u("https://evil.example/?web.telegram.org")));
+    }
+
+    #[test]
+    fn chatgpt_hosts() {
+        let gpt = Service::ChatGpt;
+        assert_eq!(gpt.id(), "chatgpt");
+        assert_eq!(Service::from_id("chatgpt"), Some(gpt));
+        assert!(gpt.owns(&u("https://chatgpt.com/c/123")));
+        assert!(gpt.owns(&u("https://auth.openai.com/log-in")));
+        assert!(gpt.owns(&u("https://cdn.oaistatic.com/assets/x.js")));
+        assert!(gpt.owns(&u("https://files.oaiusercontent.com/file-1")));
+        assert!(!gpt.owns(&u("http://chatgpt.com/")), "plain http is refused");
+        assert!(!gpt.owns(&u("https://chatgpt.com.evil.example/")));
+        assert!(!gpt.owns(&u("https://notchatgpt.com/")));
+        assert!(!gpt.owns(&u("https://openai.com@evil.example/")));
+        assert!(!gpt.owns(&u("https://accounts.google.com/")), "third-party sign-in stays outside");
+        assert_eq!(gpt.storage_origin(), None, "ChatGPT keeps its sign-in in cookies");
+        assert!(!gpt.unread_in_title());
+    }
+
+    #[test]
+    fn chatgpt_stays_apart_from_the_other_sites() {
+        let gpt = Service::ChatGpt;
+        assert!(!allowed_in_app(gpt, &u("https://www.facebook.com/")));
+        assert!(!allowed_in_app(gpt, &u("https://web.telegram.org/a/")));
+        for svc in [Service::Instagram, Service::Facebook, Service::Telegram] {
+            assert!(!allowed_in_app(svc, &u("https://chatgpt.com/")), "{}", svc.id());
+            assert!(!allowed_in_app(svc, &u("blob:https://chatgpt.com/1234")), "{}", svc.id());
+        }
+        assert!(allowed_in_app(gpt, &u("blob:https://chatgpt.com/1234")));
+        assert!(!gpt.content_script().contains("facebook.com"));
+        assert!(!Service::Facebook.content_script().contains("chatgpt.com"));
+    }
+
+    #[test]
+    fn only_facebook_gets_a_disk_store_and_only_when_asked() {
+        assert_eq!(Service::Facebook.disk_store(true, 14), Some(FACEBOOK_STORE));
+        assert_eq!(Service::Facebook.disk_store(true, 26), Some(FACEBOOK_STORE));
+        assert_eq!(Service::Facebook.disk_store(false, 26), None, "off by default");
+        assert_eq!(
+            Service::Facebook.disk_store(true, 13),
+            None,
+            "macOS 13 would fall back to the shared default store"
+        );
+        assert_eq!(Service::Facebook.disk_store(true, 0), None, "an unknown macOS version stays in memory");
+        for svc in [Service::Instagram, Service::Telegram, Service::ChatGpt] {
+            assert_eq!(svc.disk_store(true, 26), None, "{}", svc.id());
+        }
+        assert_ne!(FACEBOOK_STORE, [0; 16]);
     }
 
     #[test]
@@ -337,6 +406,9 @@ mod tests {
             assert!(allowed_in_app(svc, &u("https://www.recaptcha.net/recaptcha/api2/anchor")));
             assert!(allowed_in_app(svc, &u("https://newassets.hcaptcha.com/captcha/v1/x")));
             assert!(allowed_in_app(svc, &u("https://client-api.arkoselabs.com/fc/gc/")));
+            assert!(allowed_in_app(svc, &u("https://challenges.cloudflare.com/cdn-cgi/challenge-platform/x")));
+            assert!(!allowed_in_app(svc, &u("https://cloudflare.com/")));
+            assert!(!allowed_in_app(svc, &u("https://challenges.cloudflare.com.evil.example/")));
             assert!(!allowed_in_app(svc, &u("http://www.google.com/recaptcha/api2/anchor")));
             assert!(!allowed_in_app(svc, &u("https://www.gstatic.com/images/x.png")));
             assert!(!allowed_in_app(svc, &u("https://www.google.com/recaptcha-evil/")));

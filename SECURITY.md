@@ -23,16 +23,17 @@ Reports are handled on a best-effort basis. Fixes go to the default branch. Ther
 
 ## What Chatly defends against
 
-Chatly is designed for one situation: **someone else at your Mac** (a coworker, family member, or IT staff at the desk) who must not read your Instagram, Facebook and Telegram chats.
+Chatly is designed for one situation: **someone else at your Mac** (a coworker, family member, or IT staff at the desk) who must not read your Instagram, Facebook, Telegram and ChatGPT chats.
 
 | Threat | Defense |
 |---|---|
 | Someone opens Chatly while you're away | Password or Touch ID lock. Auto-lock on idle, screen lock, sleep, minimize and hide, and optionally app switch. |
-| Someone copies your sessions off the disk | Cookies, and the local storage items where Telegram keeps its sign-in, are only stored encrypted (XChaCha20-Poly1305, key wrapped with Argon2id). Other browsing data never touches the disk. |
+| Someone copies your sessions off the disk | Cookies, and the local storage items where Telegram keeps its sign-in, are only stored encrypted (XChaCha20-Poly1305, key wrapped with Argon2id). Other browsing data never touches the disk, unless you turn on **Keep Messenger chat history on this Mac** ([limitation 12](#known-limitations)). |
 | Someone guesses the password at the lock screen | Exponential delay after 5 misses, up to 1 hour. Optional erase after 10. |
+| Your Mac is lost or left behind for a long time | Optional sign-out after 10 days without an unlock: the saved sessions are deleted from the vault. |
 | Your screen is shared or recorded | The window is excluded from capture. |
 | Your work browser's extensions and sync | Chatly uses its own WebKit views, with no extensions and no shared cookie store. |
-| A malicious page inside one of the sites | It can't call Chatly's Rust commands (no permission covers those webviews), can't load pages outside its own site's domain list in place (Meta's domains for Instagram and Facebook, web.telegram.org for Telegram), can't reach the other sites' cookies or storage, can't open non-web URL schemes, and can't use the camera or microphone. |
+| A malicious page inside one of the sites | It can't call Chatly's Rust commands (no permission covers those webviews), can't load pages outside its own site's domain list in place (Meta's domains for Instagram and Facebook, web.telegram.org for Telegram, OpenAI's for ChatGPT), can't reach the other sites' cookies or storage, can't open non-web URL schemes, and can't use the camera or microphone. |
 
 No software is perfectly secure. This table describes what Chatly is built to do, not a guarantee. The [known limitations](#known-limitations) and [open findings](#open-findings) below are part of the picture.
 
@@ -63,7 +64,7 @@ No software is perfectly secure. This table describes what Chatly is built to do
 These are deliberate trade-offs or platform limits. Reports that only restate them aren't vulnerabilities, but ideas for closing them are welcome.
 
 1. **Touch ID is enforced by Chatly's code, not by the Secure Enclave.** The vault key is a generic password in the login keychain. Binding it to biometrics in hardware needs the data-protection keychain, which needs a paid Apple Developer signing identity. Anyone with your Mac login password, or software running as you that the keychain trusts, can read the key without a fingerprint. Leave Touch ID off if that matters.
-2. **The lockout counter and settings are stored in plain text and aren't authenticated.** Someone who can write to your user files can reset the wrong-password delay or loosen settings such as the auto-lock time. Someone with that much access can also install a keylogger, so this is out of scope. Against a copied `vault.json`, only Argon2id and the strength of your password protect you.
+2. **The lockout counter, the last-used time and settings are stored in plain text and aren't authenticated.** Someone who can write to your user files can reset the wrong-password delay or loosen settings such as the auto-lock time. Someone with that much access can also install a keylogger, so this is out of scope. Against a copied `vault.json`, only Argon2id and the strength of your password protect you.
 3. **The wrong-password delay uses the system clock.** Changing the clock needs an administrator.
 4. **Downloads aren't encrypted.** Files you save from a chat go to `~/Downloads` like in any browser. Downloads are refused while Chatly is locked.
 5. **Erase works from the lock screen.** This is the forgot-password path. Anyone at your Mac can erase Chatly and sign you out, but they can't read anything.
@@ -73,6 +74,8 @@ These are deliberate trade-offs or platform limits. Reports that only restate th
 9. **No address bar.** Chatly doesn't show which site a page comes from. The navigation allowlist is what keeps other sites' pages, such as fake login pages, out of the app.
 10. **Telegram's saved sign-in is a whole device session.** The auth keys Chatly keeps for Telegram let whoever has them use your Telegram account, the same as a linked desktop app. They're protected like the cookies (encrypted in the vault, in memory while Chatly runs). **Sign out** in Chatly's Settings only deletes them from this Mac. The session stays valid on Telegram's side until you end it in Telegram under **Settings → Devices**, or log out inside Telegram first.
 11. **Saved site storage is whatever the page wrote.** Chatly copies a site's local storage as-is (capped at 32 KiB per item and 512 KiB in all) and gives it back to the same origin only. A page can't use this to reach Chatly or another site, but it can put any small data it likes in your vault.
+12. **Keep Messenger chat history on this Mac stores Facebook's browsing data unencrypted.** It's off by default. When you turn it on (macOS 14 or later, with **Stay signed in** on), Facebook gets its own persistent WebKit store under `~/Library/WebKit/com.chatly.desktop/`, so Messenger keeps its end-to-end encryption keys and restored history between launches. That store holds Facebook's cookies, local storage, IndexedDB and cache, including your Messenger message history, protected only by macOS file permissions and FileVault, not by Chatly's password. Anyone who can read your user files can copy it and use your Facebook session. Chatly deletes it when you turn the setting off, sign out of Facebook in Settings, or erase everything, and at the next launch if a deletion didn't finish.
+13. **Sign out after 10 days unused relies on the clock and on Chatly running.** It's checked at launch and while Chatly runs, against the system clock. A copy of `vault.json` taken before the 10 days keeps its sessions (they're still encrypted). Someone who can write to your user files can reset the last-used time, or turn the setting off, like any other setting (limitation 2). Setting the clock back delays it.
 
 ## Open findings
 

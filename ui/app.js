@@ -52,7 +52,9 @@ function render(s) {
   }
 
   if (phase === 'unlocked') {
+    const removed = s.settings.removedSites || [];
     for (const btn of $$('.svc')) {
+      btn.hidden = removed.includes(btn.dataset.service);
       const on = btn.dataset.service === s.active;
       btn.classList.toggle('active', on);
       btn.setAttribute('aria-current', on ? 'page' : 'false');
@@ -336,6 +338,7 @@ function fillSettings(s) {
     if (el.type === 'checkbox') el.checked = Boolean(value);
     else el.value = String(value);
   }
+  paintSites(s);
   const touch = $('#s-touchid');
   touch.checked = s.touchIdEnabled;
   touch.disabled = !s.touchIdAvailable && !s.touchIdEnabled;
@@ -429,6 +432,61 @@ for (const btn of $$('[data-signout]')) {
     } finally {
       idle(btn);
       setTimeout(() => { btn.textContent = 'Sign out'; }, 2500);
+    }
+  });
+}
+
+function paintSites(s) {
+  const removed = s.settings.removedSites || [];
+  const left = $$('[data-remove]').filter((b) => !removed.includes(b.dataset.remove)).length;
+  for (const btn of $$('[data-remove]')) {
+    const gone = removed.includes(btn.dataset.remove);
+    btn.closest('.row').classList.toggle('removed', gone);
+    $(`[data-signout="${btn.dataset.remove}"]`).hidden = gone;
+    if (btn.dataset.armed) continue;
+    btn.textContent = gone ? 'Add' : 'Remove';
+    btn.disabled = !gone && left <= 1;
+    btn.title = btn.disabled ? 'Keep at least one site in Chatly.' : '';
+  }
+}
+
+async function setRemoved(site, remove) {
+  const settings = { ...current.settings };
+  const removed = new Set(settings.removedSites || []);
+  if (remove) removed.add(site);
+  else removed.delete(site);
+  settings.removedSites = [...removed];
+  render(await invoke('update_settings', { settings }));
+}
+
+for (const btn of $$('[data-remove]')) {
+  let armed = null;
+  const disarm = () => {
+    clearTimeout(armed);
+    armed = null;
+    delete btn.dataset.armed;
+  };
+  btn.addEventListener('click', async () => {
+    const site = btn.dataset.remove;
+    const gone = (current.settings.removedSites || []).includes(site);
+    if (!gone && !armed) {
+      btn.dataset.armed = '1';
+      btn.textContent = 'Click to remove';
+      armed = setTimeout(() => {
+        disarm();
+        paintSites(current);
+      }, 4000);
+      return;
+    }
+    disarm();
+    busy(btn, gone ? 'Adding…' : 'Removing…');
+    try {
+      await setRemoved(site, !gone);
+    } catch (_) {
+      await refresh();
+    } finally {
+      idle(btn);
+      paintSites(current);
     }
   });
 }
